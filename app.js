@@ -1,4 +1,89 @@
 (() => {
+  // relay.mjs
+  var enc = new TextEncoder();
+  var dec = new TextDecoder();
+  var hex = (a) => Array.from(a, (v) => v.toString(16).padStart(2, "0")).join("");
+  var bytes = (s) => Uint8Array.from(s.match(/../g), (v) => parseInt(v, 16));
+  var label = (k) => "cqXL/v2/" + k;
+  var libs;
+  var pair;
+  var link;
+  var base;
+  var answer;
+  var prepared;
+  function script(url) {
+    return new Promise((ok, fail) => {
+      const s = document.createElement("script");
+      s.onload = ok;
+      s.onerror = fail;
+      s.src = url;
+      document.head.append(s);
+    });
+  }
+  async function setup() {
+    if (!libs) libs = Promise.all([script("https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js"), script("https://cdn.jsdelivr.net/npm/mqtt@5.10.3/dist/mqtt.min.js")]);
+    await libs;
+  }
+  function pack(data, to) {
+    const n = nacl.randomBytes(24), box = nacl.box(enc.encode(JSON.stringify(data)), n, bytes(to), pair.secretKey);
+    return JSON.stringify([hex(pair.publicKey), hex(n), btoa(String.fromCharCode(...box))]);
+  }
+  function run(topic, listen) {
+    link = mqtt.connect("wss://broker.emqx.io:8084/mqtt", { reconnectPeriod: 5e3, connectTimeout: 7500, clean: true });
+    link.on("error", () => {
+    });
+    link.on("message", (_, m) => {
+      try {
+        if (m.length > (listen ? 4e3 : 44e3)) return;
+        let [from, nonce, str] = JSON.parse(dec.decode(m));
+        if (!/^[a-f0-9]{64}$/.test(from) || !listen && from !== base) return;
+        const data = nacl.box.open(Uint8Array.from(atob(str), (v) => v.charCodeAt(0)), bytes(nonce), bytes(from), pair.secretKey);
+        if (!data) return;
+        const { id, value } = JSON.parse(dec.decode(data));
+        if (!/^[a-f0-9]{20}$/.test(id)) return;
+        if (listen) link.publish(label(from), pack({ id, value: listen(value) }, from));
+        else if (answer?.id === id) answer.done(value);
+      } catch {
+      }
+    });
+    return new Promise((ok, fail) => {
+      const t = setTimeout(() => fail(Error("Relay unavailable")), 9500);
+      link.on("connect", () => link.subscribe(topic, (e) => {
+        clearTimeout(t);
+        e ? fail(e) : ok();
+      }));
+    });
+  }
+  async function serve(code2, listen) {
+    await setup();
+    let saved = sessionStorage.getItem("key-" + code2);
+    pair = saved ? nacl.box.keyPair.fromSecretKey(bytes(saved)) : nacl.box.keyPair();
+    sessionStorage.setItem("key-" + code2, hex(pair.secretKey));
+    base = hex(pair.publicKey);
+    await run(label(base), listen);
+  }
+  function suffix() {
+    return base ? "#" + base : "";
+  }
+  async function relay(value) {
+    if (!prepared) prepared = (async () => {
+      await setup();
+      pair = nacl.box.keyPair();
+      base = location.hash.slice(1);
+      await run(label(hex(pair.publicKey)), null);
+    })();
+    await prepared;
+    return new Promise((ok, fail) => {
+      const id = hex(nacl.randomBytes(10));
+      const t = setTimeout(() => fail(Error("Host unreachable")), 4500);
+      answer = { id, done: (v) => {
+        clearTimeout(t);
+        ok(v);
+      } };
+      link.publish(label(base), pack({ id, value }, base));
+    });
+  }
+
   // questions.mjs
   var questions = [
     ["The school fair", "Which plan prevents the most disposable cup waste at tomorrow\u2019s fair?", "More labelled bins|Washable cups with a return desk|A cleanup after the fair|Thinner paper cups", 1, "Reusing cups prevents waste before it reaches a bin.", 0],
@@ -169,6 +254,8 @@
     code = saved ? b.pin : String(1e5 + crypto.getRandomValues(new Uint32Array(1))[0] % 9e5);
     broker = await openPeer(peerID(code));
     room = saved || create(b.token, b.short);
+    if (typeof document.head !== "undefined") serve(code, (value) => hostReply(value, false)).catch(() => {
+    });
     broker.on("connection", (c) => c.on("data", (raw) => {
       if (typeof raw !== "string" || raw.length > 1500) return;
       try {
@@ -192,6 +279,12 @@
     } catch {
     }
     if (old?.host === b.token) return host(b, old);
+    if (/^#[a-f0-9]{64}$/.test(location.hash) && !conn?.open) {
+      try {
+        return await relay(b);
+      } catch {
+      }
+    }
     if (!broker || broker.destroyed) broker = await openPeer(void 0);
     if (!conn?.open || code !== b.pin) {
       code = b.pin;
@@ -262,13 +355,13 @@
     if (loadingCity || document.body.classList.contains("phone")) return;
     loadingCity = true;
     if (offline) {
-      const script = document.createElement("script");
-      script.textContent = document.getElementById("citySource").textContent;
-      document.body.append(script);
+      const script2 = document.createElement("script");
+      script2.textContent = document.getElementById("citySource").textContent;
+      document.body.append(script2);
     } else {
-      const script = document.createElement("script");
-      script.src = "./city.js";
-      document.body.append(script);
+      const script2 = document.createElement("script");
+      script2.src = "./city.js";
+      document.body.append(script2);
     }
   }
   $("#home").onclick = () => {
@@ -300,7 +393,7 @@
   }
   function join() {
     document.body.className = "phone";
-    main.innerHTML = '<h2>Join the town</h2><form><label>Game PIN<input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6 digits" required></label><label>Nickname<input id="nick" required maxlength="16" placeholder="Choose a nickname"></label>Use a nickname only. This connects your browser to the game host.<br>Pick your avatar<div class="chips">' + icons.map((a, i) => '<button type="button" data-icon="' + i + '" class="' + (i ? "" : "chosen") + '">' + a + "</button>").join("") + '</div><button class="primary">Join game \u2192</button></form>';
+    main.innerHTML = '<h2>Join the town</h2><form><label>Game PIN<input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6 digits" required></label><label>Nickname<input id="nick" required maxlength="16" placeholder="Choose a nickname"></label>Use a nickname only. Your answers go to the host directly or through an encrypted relay.<br>Pick your avatar<div class="chips">' + icons.map((a, i) => '<button type="button" data-icon="' + i + '" class="' + (i ? "" : "chosen") + '">' + a + "</button>").join("") + '</div><button class="primary">Join game \u2192</button></form>';
     $("#code").value = pin;
     main.querySelector("form").onsubmit = (e) => {
       e.preventDefault();
@@ -309,7 +402,7 @@
     };
   }
   function qr() {
-    const code2 = new QR(0, 1), url = location.origin + location.pathname + "?pin=" + pin;
+    const code2 = new QR(0, 1), url = location.origin + location.pathname + "?pin=" + pin + suffix();
     code2.addData(url);
     code2.make();
     let d = "", n = code2.getModuleCount();
@@ -324,8 +417,9 @@
     let { h, phase, q, result: r, me, players, i, total } = s, host2 = h || practice, phone = !host2, question = phase === "question", done = phase === "done", vote = q?.type === "Vote";
     document.body.className = "play" + (phone ? " phone" : "") + (r?.delta < 0 ? " negative" : "");
     if (host2) city();
-    let k = JSON.stringify([phase, i, s.pause, s.votes, players.length, me?.a, players[0]?.name, s.end]);
+    let k = JSON.stringify([suffix(), phase, i, s.pause, s.votes, players.length, me?.a, players[0]?.name, s.end]);
     if (screen === k) return;
+    if (h && !practice && suffix() && !location.hash) history.replaceState(null, "", "?pin=" + pin + suffix());
     screen = k;
     status.innerHTML = phone || phase === "lobby" ? "" : meters(s);
     let board = players.slice(0, 5).map((x, j) => '<div class="score">' + (j + 1) + ". " + icons[x.icon] + " " + x.name + "<b>" + x.score + " pts</b></div>").join("");
@@ -390,6 +484,7 @@
     if (act === "create") $("#create").textContent = "Connecting\u2026";
     try {
       let s = await request(b);
+      if (!s.error) s = JSON.parse(JSON.stringify(s), (key, v) => typeof v === "string" ? v.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;") : v);
       if (s.error) {
         if (!state && pin && !$("#nick")) join();
         if (s.error !== "Please join again") msg(s.error);
@@ -401,7 +496,7 @@
           sessionStorage.setItem("joined-" + pin, "1");
         } catch {
         }
-        history.replaceState(null, "", "?pin=" + pin);
+        history.replaceState(null, "", "?pin=" + pin + location.hash);
       }
       offset = s.time - Date.now();
       render(s);
@@ -434,7 +529,7 @@
       send("next");
     }
     if (id === "host") {
-      main.innerHTML = '<h2>Host a game</h2><p>Keep this tab open. Phones connect directly to this browser using PeerJS. Share the PIN only with your group.</p><select id="length"><option value="16">Full year \xB7 16 rounds</option><option value="8">Quick game \xB7 8 rounds</option></select>' + btn("create", "Open lobby \u2192", "primary");
+      main.innerHTML = '<h2>Host a game</h2><p>Keep this tab open. Phones use direct connections or an encrypted relay. Share the PIN only with your group.</p><select id="length"><option value="16">Full year \xB7 16 rounds</option><option value="8">Quick game \xB7 8 rounds</option></select>' + btn("create", "Open lobby \u2192", "primary");
       document.body.className = "play";
     }
     if (id === "create") send("create", { short: $("#length").value === "8" });
@@ -448,7 +543,7 @@
     if (id === "home2") location.href = location.pathname;
     if (id === "pause" || id === "next") send(id);
     if (id === "copy") {
-      let url = location.origin + location.pathname + "?pin=" + pin;
+      let url = location.origin + location.pathname + "?pin=" + pin + suffix();
       try {
         await navigator.clipboard.writeText(url);
         msg("Join link copied");
