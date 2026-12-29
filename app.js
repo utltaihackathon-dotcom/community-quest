@@ -28,11 +28,17 @@
     const n = nacl.randomBytes(24), box = nacl.box(enc.encode(JSON.stringify(data)), n, bytes(to), pair.secretKey);
     return JSON.stringify([hex(pair.publicKey), hex(n), btoa(String.fromCharCode(...box))]);
   }
-  function run(topic, listen) {
-    link = mqtt.connect("wss://broker.emqx.io:8084/mqtt", { reconnectPeriod: 5e3, connectTimeout: 7500, clean: true });
-    link.on("error", () => {
+  var status = "";
+  var active = "";
+  function connection() {
+    return status;
+  }
+  var endpoints = ["wss://mqtt.eclipseprojects.io/mqtt", "wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+  function run(topic, listen, num) {
+    const client = mqtt.connect(endpoints[num], { reconnectPeriod: 5e3, connectTimeout: 7500, clean: true });
+    client.on("error", () => {
     });
-    link.on("message", (_, m) => {
+    client.on("message", (_, m) => {
       try {
         if (m.length > (listen ? 4e3 : 44e3)) return;
         let [from, nonce, str] = JSON.parse(dec.decode(m));
@@ -41,17 +47,35 @@
         if (!data) return;
         const { id, value } = JSON.parse(dec.decode(data));
         if (!/^[a-f0-9]{20}$/.test(id)) return;
-        if (listen) link.publish(label(from), pack({ id, value: listen(value) }, from));
+        if (listen) client.publish(label(from), pack({ id, value: listen(value) }, from));
         else if (answer?.id === id) answer.done(value);
       } catch {
       }
     });
     return new Promise((ok, fail) => {
-      const t = setTimeout(() => fail(Error("Relay unavailable")), 9500);
-      link.on("connect", () => link.subscribe(topic, (e) => {
+      const t = setTimeout(() => {
+        client.end(true);
+        fail(Error("Relay unavailable"));
+      }, 8e3);
+      client.on("connect", () => client.subscribe(topic, (e, grant) => {
         clearTimeout(t);
-        e ? fail(e) : ok();
+        if (e || !grant?.length || grant[0].qos === 128) {
+          client.end(true);
+          fail(Error("Relay unavailable"));
+          return;
+        }
+        if (listen && link && link !== client) {
+          client.end(true);
+          return;
+        }
+        link = client;
+        active = String(num);
+        status = "QR relay connected";
+        ok();
       }));
+      client.on("offline", () => {
+        if (link === client) status = "Relay reconnecting\u2026";
+      });
     });
   }
   async function serve(code2, listen) {
@@ -60,17 +84,22 @@
     pair = saved ? nacl.box.keyPair.fromSecretKey(bytes(saved)) : nacl.box.keyPair();
     sessionStorage.setItem("key-" + code2, hex(pair.secretKey));
     base = hex(pair.publicKey);
-    await run(label(base), listen);
+    status = "Connecting QR relay\u2026";
+    try {
+      await Promise.any(endpoints.map((_, i) => run(label(base), listen, i)));
+    } catch {
+      status = "Direct connection only";
+    }
   }
   function suffix() {
-    return base ? "#" + base : "";
+    return active ? "#" + base + active : "";
   }
   async function relay(value) {
     if (!prepared) prepared = (async () => {
       await setup();
       pair = nacl.box.keyPair();
-      base = location.hash.slice(1);
-      await run(label(hex(pair.publicKey)), null);
+      base = location.hash.slice(1, 65);
+      await run(label(hex(pair.publicKey)), null, Number(location.hash.slice(-1)));
     })();
     await prepared;
     return new Promise((ok, fail) => {
@@ -279,7 +308,7 @@
     } catch {
     }
     if (old?.host === b.token) return host(b, old);
-    if (/^#[a-f0-9]{64}$/.test(location.hash) && !conn?.open) {
+    if (/^#[a-f0-9]{64}[0-2]$/.test(location.hash) && !conn?.open) {
       try {
         return await relay(b);
       } catch {
@@ -325,7 +354,7 @@
   // pages-src.js
   var $ = (s) => document.querySelector(s);
   var main = $("main");
-  var status = $("#status");
+  var status2 = $("#status");
   var offline = location.protocol === "file:";
   var icons = ["\u{1F98A}", "\u{1F43C}", "\u{1F428}", "\u{1F981}", "\u{1F438}", "\u{1F42F}"];
   var names = ["Environment", "Wellbeing", "Trust", "Infrastructure"];
@@ -417,14 +446,14 @@
     let { h, phase, q, result: r, me, players, i, total } = s, host2 = h || practice, phone = !host2, question = phase === "question", done = phase === "done", vote = q?.type === "Vote";
     document.body.className = "play" + (phone ? " phone" : "") + (r?.delta < 0 ? " negative" : "");
     if (host2) city();
-    let k = JSON.stringify([suffix(), phase, i, s.pause, s.votes, players.length, me?.a, players[0]?.name, s.end]);
+    let k = JSON.stringify([connection(), suffix(), phase, i, s.pause, s.votes, players.length, me?.a, players[0]?.name, s.end]);
     if (screen === k) return;
     if (h && !practice && suffix() && !location.hash) history.replaceState(null, "", "?pin=" + pin + suffix());
     screen = k;
-    status.innerHTML = phone || phase === "lobby" ? "" : meters(s);
+    status2.innerHTML = phone || phase === "lobby" ? "" : meters(s);
     let board = players.slice(0, 5).map((x, j) => '<div class="score">' + (j + 1) + ". " + icons[x.icon] + " " + x.name + "<b>" + x.score + " pts</b></div>").join("");
     if (phase === "lobby") {
-      main.innerHTML = host2 ? '<span class="tag">Lobby \xB7 ' + total + ' rounds</span><h2>Scan to join</h2><div class="row">' + qr() + '<div><small>Game PIN</small><div class="pin">' + pin + "</div>" + btn("copy", "Copy join link", "plain link") + "</div></div><b>" + players.length + ' joined</b> \xB7 Tap a name to remove<div class="chips">' + players.map((x) => '<button data-kick="' + x.id + '">' + icons[x.icon] + " " + x.name + " \xD7</button>").join("") + '</div><button id="next" class="primary" ' + (!players.length ? "disabled" : "") + ">Start game \u2192</button>" : "<h2>" + icons[me.icon] + " You\u2019re in, " + me.name + '!</h2><p>Waiting for the host to start.</p><div class="chips">' + players.map((x) => "<span>" + icons[x.icon] + " " + x.name + "</span>").join("") + "</div>";
+      main.innerHTML = host2 ? '<span class="tag">Lobby \xB7 ' + total + " rounds</span> <small>" + connection() + '</small><h2>Scan to join</h2><div class="row">' + qr() + '<div><small>Game PIN</small><div class="pin">' + pin + "</div>" + btn("copy", "Copy join link", "plain link") + "</div></div><b>" + players.length + ' joined</b> \xB7 Tap a name to remove<div class="chips">' + players.map((x) => '<button data-kick="' + x.id + '">' + icons[x.icon] + " " + x.name + " \xD7</button>").join("") + '</div><button id="next" class="primary" ' + (!players.length ? "disabled" : "") + ">Start game \u2192</button>" : "<h2>" + icons[me.icon] + " You\u2019re in, " + me.name + '!</h2><p>Waiting for the host to start.</p><div class="chips">' + players.map((x) => "<span>" + icons[x.icon] + " " + x.name + "</span>").join("") + "</div>";
       return;
     }
     let head = '<div class="row"><small>' + (classroom ? "Classroom" : practice ? "Practice" : h ? "PIN " + pin : icons[me.icon] + " " + me.score + " pts") + " \xB7 " + (i + 1) + " / " + total + '</small><span class="tag">' + (vote ? "Council vote" : q.level + (q.type ? " \xB7 " + q.type + " crisis" : "")) + "</span>" + (question && !classroom ? '<b id="clock"></b>' : "") + "</div>";
@@ -481,6 +510,7 @@
     }
     if (busy) return;
     busy = act;
+    if (act === "join") main.querySelector("form button:last-child").textContent = "Joining\u2026";
     if (act === "create") $("#create").textContent = "Connecting\u2026";
     try {
       let s = await request(b);
@@ -505,6 +535,7 @@
       if (!state && pin && !$("#nick")) join();
     } finally {
       busy = false;
+      if ($("#nick")) main.querySelector("form button:last-child").textContent = "Join game \u2192";
       if ($("#create")) $("#create").textContent = "Open lobby \u2192";
     }
   }
